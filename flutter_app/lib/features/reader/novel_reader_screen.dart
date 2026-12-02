@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,18 +10,57 @@ import '../../utils/tts_service.dart';
 
 import '../../data/api/comic_api.dart';
 import '../../data/api/api_client.dart';
+import '../../data/providers/ai_provider.dart';
 import '../../data/providers/auth_provider.dart';
 import '../../data/providers/comic_provider.dart';
 import '../../data/services/cache_service.dart';
 import '../../data/services/novel_reading_position.dart';
 import '../../data/services/reading_activity_tracker.dart';
 import '../../data/services/reader_chapter_loader.dart';
+import '../../l10n/app_localizations.dart';
+import 'novel_chapter_recap.dart';
 import 'novel_settings.dart';
 import 'novel_panels.dart';
 import 'novel_tap_zone_settings.dart';
 import 'novel_content.dart';
 import 'novel_html_content.dart';
 import 'novel_html_pages.dart';
+
+/// 按段落分割纯文本章节，HTML 章节返回空列表以避免无谓分割开销。
+List<String> splitNovelTextParagraphs(String content, String? mimeType) {
+  if (content.isEmpty || isNovelHtml(content, mimeType)) {
+    return const [];
+  }
+  return content
+      .split('\n')
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList(growable: false);
+}
+
+/// 搜索/听书纯文本缓存：按需延迟填充，最多保留 [maxEntries] 章并淘汰最早写入的键。
+@visibleForTesting
+class BoundedChapterTextCache {
+  BoundedChapterTextCache({this.maxEntries = 32}) : assert(maxEntries > 0);
+
+  final int maxEntries;
+  final Map<int, String> _entries = <int, String>{};
+
+  int get length => _entries.length;
+  bool containsKey(int chapterIndex) => _entries.containsKey(chapterIndex);
+  String? operator [](int chapterIndex) => _entries[chapterIndex];
+  Iterable<int> get keys => _entries.keys;
+
+  void put(int chapterIndex, String plainText) {
+    _entries.remove(chapterIndex);
+    _entries[chapterIndex] = plainText;
+    while (_entries.length > maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  void clear() => _entries.clear();
+}
 
 /// 小说阅读器
 class NovelReaderScreen extends ConsumerStatefulWidget {
@@ -47,7 +87,9 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   String _chapterContent = '';
   String _chapterTitle = '';
   String? _chapterMimeType;
-  bool get _isHtml => isNovelHtml(_chapterContent, _chapterMimeType);
+  bool _isHtml = false;
+  bool _htmlPreparing = false;
+  List<String> _cachedParagraphs = const [];
   double _htmlDragDistance = 0;
   late final AnimationController _htmlPageAnimation;
   Animation<Offset> _htmlPageSlide = const AlwaysStoppedAnimation(Offset.zero);
@@ -106,8 +148,17 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   Timer? _prefsSaveTimer;
   String _userId = '';
 
-  // 搜索用：缓存章节内容
-  final Map<int, String> _chapterCache = {};
+  // 搜索/听书用：按需缓存章节纯文本（上限 32 章）
+  final BoundedChapterTextCache _chapterCache = BoundedChapterTextCache();
+
+  // AI 前情提要状态
+  bool _showRecap = false;
+  bool _recapLoading = false;
+  ChapterRecap? _recapData;
+  String? _recapError;
+  final Map<int, ChapterRecap> _recapCache = {};
+  CancelToken? _recapCancelToken;
+  int _recapRequestGeneration = 0;
 
   @override
   void initState() {
@@ -150,6 +201,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
     }
     _htmlPageAnimation.dispose();
     ServicesBinding.instance.keyboard.removeHandler(_handleKeyEvent);
+    _recapCancelToken?.cancel();
     _autoScrollTimer?.cancel();
     _timeTimer?.cancel();
     _tts.stop();
@@ -186,6 +238,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
         _totalChapters == 0) {
       return null;
     }
+    if (_htmlPreparing) return _positionToRestore ?? _lastKnownPosition;
     if (_positionToRestore != null) return _positionToRestore;
     if (_settings.pageMode == NovelPageMode.scroll &&
         (!_scrollController.hasClients ||
@@ -353,8 +406,12 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
 
   void _startTTS() {
     if (!_tts.isSupported) return;
-    final text = _stripHtml(_chapterContent);
+    final cached = _chapterCache[_currentChapter];
+    final text = cached ?? _stripHtml(_chapterContent, _chapterMimeType);
     if (text.trim().isEmpty) return;
+    if (cached == null) {
+      _chapterCache.put(_currentChapter, text);
+    }
     _tts.setSpeechRate(_ttsRate);
     _tts.speak(text);
     setState(() {
@@ -743,10 +800,14 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   Future<void> _loadChapter(int index, {NovelReadingPosition? position}) async {
     if (index < 0 || index >= _totalChapters) return;
     _positionSaveTimer?.cancel();
+    _recapCancelToken?.cancel();
+    _recapCancelToken = null;
+    _recapRequestGeneration++;
     _htmlPageAnimation.stop();
     _htmlPageSlide = const AlwaysStoppedAnimation(Offset.zero);
     _positionToRestore = position;
     _lastKnownPosition = position;
+    _htmlPreparing = false;
     final generation = ++_chapterLoadGeneration;
     setState(() {
       _chapterLoading = true;
@@ -754,21 +815,27 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
       _loadError = null;
       _swipePage = 0;
       _swipeTotalPages = 1;
+      _showRecap = false;
+      _recapLoading = false;
+      _recapError = null;
+      _recapData = _recapCache[index];
     });
     try {
       final data = await _chapterLoader.load(index);
       if (!mounted || generation != _chapterLoadGeneration) return;
-      final content = data['content'] ?? '';
-      final chapterTitle = data['title'] ?? '第${index + 1}章';
-      final chapterMimeType = data['mimeType'];
+      final content = (data['content'] as String?) ?? '';
+      final chapterTitle = (data['title'] as String?) ?? '第${index + 1}章';
+      final chapterMimeType = data['mimeType'] as String?;
+      final isHtml = isNovelHtml(content, chapterMimeType);
+      final paragraphs = splitNovelTextParagraphs(content, chapterMimeType);
       setState(() {
         _chapterContent = content;
         _chapterTitle = chapterTitle;
         _chapterMimeType = chapterMimeType;
+        _isHtml = isHtml;
+        _cachedParagraphs = paragraphs;
         _chapterLoading = false;
       });
-      // 缓存内容用于搜索
-      _chapterCache[index] = _stripHtml(content);
       // 重置翻页状态并滚动到顶部
       _swipePage = 0;
       if (_scrollController.hasClients) {
@@ -786,8 +853,12 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
       unawaited(_prefetchChapters(index));
     } catch (e) {
       if (mounted && generation == _chapterLoadGeneration) {
+        _htmlPreparing = false;
         setState(() {
           _chapterContent = '';
+          _chapterMimeType = null;
+          _isHtml = false;
+          _cachedParagraphs = const [];
           _chapterLoading = false;
           _loadError = '章节加载失败：$e';
         });
@@ -863,6 +934,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   void _onHtmlPageMetrics(NovelHtmlPageMetrics metrics) {
     if (!mounted ||
         _chapterLoading ||
+        _htmlPreparing ||
         _settings.pageMode != NovelPageMode.swipe) {
       return;
     }
@@ -884,7 +956,10 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   void _restoreScrollPosition({int attempt = 0}) {
     final generation = _chapterLoadGeneration;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _chapterLoading || generation != _chapterLoadGeneration) {
+      if (!mounted ||
+          _chapterLoading ||
+          _htmlPreparing ||
+          generation != _chapterLoadGeneration) {
         return;
       }
       final position = _positionToRestore;
@@ -1013,14 +1088,21 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
     }
   }
 
-  /// 搜索用：获取章节纯文本内容
+  /// 搜索用：按需懒提取并缓存章节纯文本内容
   Future<String> _getChapterText(int index) async {
-    if (_chapterCache.containsKey(index)) return _chapterCache[index]!;
+    final cached = _chapterCache[index];
+    if (cached != null) return cached;
+    if (index == _currentChapter && _chapterContent.isNotEmpty) {
+      final text = _stripHtml(_chapterContent, _chapterMimeType);
+      _chapterCache.put(index, text);
+      return text;
+    }
     try {
       final data = await _chapterLoader.load(index);
-      final content = data['content'] ?? '';
-      final text = _stripHtml(content);
-      _chapterCache[index] = text;
+      final content = (data['content'] as String?) ?? '';
+      final mimeType = data['mimeType'] as String?;
+      final text = _stripHtml(content, mimeType);
+      _chapterCache.put(index, text);
       return text;
     } catch (_) {
       return '';
@@ -1160,7 +1242,100 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
     }
   }
 
-  String _stripHtml(String content) => novelPlainText(content);
+  String _stripHtml(String content, [String? mimeType]) =>
+      novelPlainText(content, mimeType);
+
+  // ============================================================
+  // AI 前情提要
+  // ============================================================
+
+  void _expandChapterRecap() {
+    if (_recapLoading) {
+      setState(() => _showRecap = true);
+      return;
+    }
+    if (_recapData != null) {
+      setState(() {
+        _showRecap = true;
+        _recapError = null;
+      });
+      return;
+    }
+    unawaited(_fetchChapterRecap());
+  }
+
+  void _collapseChapterRecap() {
+    setState(() => _showRecap = false);
+  }
+
+  Future<void> _fetchChapterRecap({bool forceRefresh = false}) async {
+    if (_currentChapter <= 0) return;
+    if (_recapLoading && !forceRefresh) return;
+
+    _recapCancelToken?.cancel();
+    final cancelToken = CancelToken();
+    _recapCancelToken = cancelToken;
+    final chapterIndex = _currentChapter;
+    final generation = ++_recapRequestGeneration;
+    final locale = AppLocalizations.of(context).locale;
+    final targetLang = locale.languageCode == 'en' ? 'en' : 'zh-CN';
+
+    setState(() {
+      _showRecap = true;
+      _recapLoading = true;
+      _recapError = null;
+    });
+
+    try {
+      final recap = await _api.getChapterRecap(
+        widget.comicId,
+        chapterIndex: chapterIndex,
+        targetLang: targetLang,
+        cancelToken: cancelToken,
+      );
+      if (!mounted ||
+          generation != _recapRequestGeneration ||
+          chapterIndex != _currentChapter) {
+        return;
+      }
+      if (recap != null) {
+        _recapCache[chapterIndex] = recap;
+      } else {
+        _recapCache.remove(chapterIndex);
+      }
+      setState(() {
+        _recapData = recap;
+        _recapLoading = false;
+        _recapError = null;
+      });
+    } on DioException catch (e) {
+      if (CancelToken.isCancel(e)) return;
+      if (!mounted ||
+          generation != _recapRequestGeneration ||
+          chapterIndex != _currentChapter) {
+        return;
+      }
+      String? errorMessage;
+      final responseData = e.response?.data;
+      if (responseData is Map && responseData['error'] != null) {
+        errorMessage = responseData['error'].toString().trim();
+      }
+      setState(() {
+        _recapLoading = false;
+        _recapError = errorMessage ?? '';
+      });
+    } catch (_) {
+      if (!mounted ||
+          generation != _recapRequestGeneration ||
+          chapterIndex != _currentChapter) {
+        return;
+      }
+      setState(() {
+        _recapLoading = false;
+        _recapError = '';
+      });
+    }
+  }
 
   // ============================================================
   // UI 构建
@@ -1168,6 +1343,9 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
 
   @override
   Widget build(BuildContext context) {
+    // 尽早监听 AI 状态，与章节列表并行拉取，避免正文渲染后再插入按钮引起排版抖动。
+    final aiConfigured = ref.watch(aiConfiguredProvider).valueOrNull ?? false;
+
     if (_loading) {
       return Scaffold(
         backgroundColor: _settings.backgroundColor,
@@ -1244,7 +1422,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
                   child: GestureDetector(
                     behavior: HitTestBehavior.translucent,
                     onTapUp: _handleContentTap,
-                    child: _buildContentView(),
+                    child: _buildContentView(aiConfigured: aiConfigured),
                   ),
                 ),
                 // 底部状态栏
@@ -1587,7 +1765,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
   }
 
   /// 文本内容区域
-  Widget _buildContentView() {
+  Widget _buildContentView({required bool aiConfigured}) {
     if (_chapterLoading) {
       return Center(
         child: CircularProgressIndicator(
@@ -1625,17 +1803,15 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
       );
     }
 
-    // 将文本按段落分割
-    final paragraphs = _chapterContent
-        .split('\n')
-        .where((line) => line.trim().isNotEmpty)
-        .toList();
+    final paragraphs = _cachedParagraphs;
+
+    final showChapterRecap = aiConfigured && _currentChapter > 0;
 
     List<Widget> contentWidgets({double? maxImageHeight}) => <Widget>[
           // 章节标题
           NovelPageAtomic(
               child: Padding(
-            padding: const EdgeInsets.only(bottom: 24),
+            padding: EdgeInsets.only(bottom: showChapterRecap ? 16 : 24),
             child: Text(
               _chapterTitle,
               style: TextStyle(
@@ -1648,6 +1824,18 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
               textAlign: TextAlign.center,
             ),
           )),
+          // AI 前情提要（章节标题下方）
+          if (showChapterRecap)
+            NovelChapterRecapCard(
+              settings: _settings,
+              expanded: _showRecap,
+              loading: _recapLoading,
+              recap: _recapData,
+              error: _recapError,
+              onExpand: _expandChapterRecap,
+              onCollapse: _collapseChapterRecap,
+              onRefresh: () => unawaited(_fetchChapterRecap(forceRefresh: true)),
+            ),
           // 章节正文（段落）
           if (_isHtml)
             _buildHtmlContent(maxImageHeight: maxImageHeight)
@@ -1656,7 +1844,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
                   padding: const EdgeInsets.only(bottom: 16),
                   child: _settings.pageMode == NovelPageMode.swipe
                       ? Text(
-                          '　　${p.trim()}',
+                          '　　$p',
                           style: TextStyle(
                             color: _settings.textColor,
                             fontSize: _settings.fontSize,
@@ -1665,7 +1853,7 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
                           ),
                         )
                       : SelectableText(
-                          '　　${p.trim()}',
+                          '　　$p',
                           style: TextStyle(
                             color: _settings.textColor,
                             fontSize: _settings.fontSize,
@@ -1723,9 +1911,11 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
                 _onHtmlPageMetrics(metrics);
               }
             },
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: contentWidgets(maxImageHeight: pageHeight),
+            child: RepaintBoundary(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: contentWidgets(maxImageHeight: pageHeight),
+              ),
             ),
           ),
         );
@@ -1785,11 +1975,24 @@ class _NovelReaderScreenState extends ConsumerState<NovelReaderScreen>
     );
   }
 
+  void _handleHtmlPreparingChanged(bool preparing) {
+    final wasPreparing = _htmlPreparing;
+    _htmlPreparing = preparing;
+    if (wasPreparing &&
+        !preparing &&
+        mounted &&
+        _settings.pageMode == NovelPageMode.scroll &&
+        _positionToRestore != null) {
+      _restoreScrollPosition();
+    }
+  }
+
   Widget _buildHtmlContent({double? maxImageHeight}) {
     final content = NovelHtmlContent(
       content: _chapterContent,
       serverUrl: ref.read(apiClientProvider).baseUrl,
       maxImageHeight: maxImageHeight,
+      onPreparingChanged: _handleHtmlPreparingChanged,
       textStyle: TextStyle(
         color: _settings.textColor,
         fontSize: _settings.fontSize,
